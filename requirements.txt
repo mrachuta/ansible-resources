@@ -1,6 +1,7 @@
 # pur
 # pip install --force-reinstall -U -r requirements.txt
-ansible-core>=2.20.0,<2.21.0
-ansible-lint>=26.1.0,<27.0.0
-black>=26.1.0,<27.0.0
-hvac>=2.4.0,<2.5.0
+ansible-core==2.20.11
+ansible-lint==26.11.0
+black==26.10.1
+hvac==2.4.0
+passlib==1.9.5
