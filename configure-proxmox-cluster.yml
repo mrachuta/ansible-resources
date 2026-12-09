@@ -2,18 +2,30 @@
 - name: Configure Proxmox VE nodes
   hosts: "{{ target_hosts | default('proxmox_nodes') }}"
   become: true
-  gather_facts: "{{ not (ansible_use_vault_for_authentication| default(false) | bool) }}"
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
 
   pre_tasks:
     - name: "Configure Vault authentication"
-      when: ansible_use_vault_for_authentication | default(false) | bool
+      when: homelab_use_vault_for_authentication | default(false) | bool
       ansible.builtin.include_role:
         name: vm_vault_authentication
+        apply:
+          tags:
+            - always
       vars:
-        vm_vault_authentication_vault_secret_path: "infra/ansible"
+        vm_vault_authentication_gather_facts: false
+      tags:
+        - always
+
+    - name: Gather facts after configuring the connection
+      ansible.builtin.setup:
+      tags:
+        - always
 
     - name: "Read root SSH public key from Vault"
-      when: ansible_use_vault_for_authentication | default(false) | bool
+      when: homelab_use_vault_for_authentication | default(false) | bool
       delegate_to: localhost
       delegate_facts: true
       run_once: true
@@ -22,10 +34,24 @@
         proxmox_vault_root_ssh_public_key: >-
           {{ lookup(
             'community.hashi_vault.vault_kv2_get',
-            'infra/proxmox',
-            engine_mount_point='secret'
+            proxmox_vault_auth_path,
+            engine_mount_point=proxmox_vault_kv_mount
           ).secret.root_ssh_public_key }}
       no_log: true
+
+    - name: Read Proxmox TLS bundle from Vault
+      tags:
+        - proxmox_tls
+      when:
+        - proxmox_tls_enabled | default(true) | bool
+        - not ansible_check_mode
+      delegate_to: localhost
+      become: false
+      no_log: true
+      ansible.builtin.set_fact:
+        proxmox_tls_bundle: >-
+          {{ lookup('community.hashi_vault.vault_kv2_get',
+                    proxmox_vault_tls_path, engine_mount_point=proxmox_vault_kv_mount).secret }}
 
   tasks:
     - name: Check whether the Proxmox enterprise Deb822 repository exists
@@ -110,7 +136,7 @@
 
     - name: Install root SSH public key from Vault
       when:
-        - ansible_use_vault_for_authentication | default(false) | bool
+        - homelab_use_vault_for_authentication | default(false) | bool
         - not ansible_check_mode
       ansible.posix.authorized_key:
         user: root
@@ -119,10 +145,57 @@
 
     - name: Install root SSH public key from local file
       when:
-        - not (ansible_use_vault_for_authentication | default(false) | bool)
+        - not (homelab_use_vault_for_authentication | default(false) | bool)
         - not ansible_check_mode
       ansible.posix.authorized_key:
         user: root
         key: "{{ lookup('file', item) }}"
         state: present
       loop: "{{ proxmox_root_ssh_keys_paths }}"
+
+    - name: Install Vault-published Proxmox TLS certificate
+      tags:
+        - proxmox_tls
+      when:
+        - proxmox_tls_enabled | default(true) | bool
+        - not ansible_check_mode
+      block:
+        - name: Create a protected directory for pvenode input
+          ansible.builtin.tempfile:
+            state: directory
+            path: /run
+            prefix: ansible-proxmox-tls-
+          register: proxmox_tls_staging
+
+        - name: Write the certificate and key for pvenode
+          ansible.builtin.copy:
+            content: "{{ proxmox_tls_bundle[item.field] | trim }}\n"
+            dest: "{{ proxmox_tls_staging.path }}/{{ item.name }}"
+            mode: "0600"
+          loop:
+            - {field: cert, name: pveproxy-ssl.pem}
+            - {field: key, name: pveproxy-ssl.key}
+          diff: false
+          no_log: true
+
+        - name: Install Proxmox custom certificate and restart pveproxy
+          ansible.builtin.command:
+            argv:
+              - pvenode
+              - cert
+              - set
+              - "{{ proxmox_tls_staging.path }}/pveproxy-ssl.pem"
+              - "{{ proxmox_tls_staging.path }}/pveproxy-ssl.key"
+              - --force
+              - "1"
+              - --restart
+              - "1"
+          changed_when: true
+          no_log: true
+
+      always:
+        - name: Remove temporary pvenode input
+          ansible.builtin.file:
+            path: "{{ proxmox_tls_staging.path }}"
+            state: absent
+          when: proxmox_tls_staging.path is defined

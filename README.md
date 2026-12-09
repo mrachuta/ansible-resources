@@ -227,19 +227,16 @@ ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
   are not changed.
 - TLS settings live in the ignored `group_vars/proxmox_nodes.yml`:
   `proxmox_tls_enabled: true`,
-  `proxmox_vault_tls_path: infra/proxmox/tls/proxmox.int.tkbx.us`,
-  `proxmox_tls_hostname: "{{ ansible_facts.fqdn }}"`, and
-  `proxmox_tls_min_validity_seconds: 86400`. Set a per-host
+  `proxmox_vault_tls_path: infra/proxmox/tls/proxmox.int.tkbx.us`, and
+  `proxmox_tls_hostname: "{{ ansible_facts.fqdn }}"`. Set a per-host
   `proxmox_tls_hostname` if the node's reported FQDN differs from its certificate
   DNS name. The KV v2 mount is `secret`; the record must contain `cert` (full
   chain) and `key` (unencrypted private key). TLS lookup uses the controller's
   existing Vault authentication even if Vault-backed SSH is disabled.
 - Requires OpenSSL, trusted issuer roots and a running Proxmox cluster
-  filesystem on each target. Before installation it checks chain trust, server
-  purpose, hostname, remaining validity and private-key match. Staged files are
-  protected and removed even after failures. Existing custom files are backed
-  up under root-only `/var/backups/proxmox-tls-*` directories before replacement.
-  Retain or remove these private-key backups according to your recovery policy.
+  filesystem on each node. The playbook does not prevalidate the staged bundle
+  or back up the previous certificate and key. Staged files are protected and
+  removed even after failures.
 - Unchanged custom files do not trigger installation or restart. The playbook
   verifies the served certificate over verified local TLS before advancing,
   including on unchanged runs. A failed activation is not rolled back
@@ -253,10 +250,9 @@ ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
   ```
 
   This retains connection authentication but skips repository, locale, timezone
-  and administrator-key changes. `--check` validates the bundle's validity,
-  trust, hostname and key match on the controller without staging or installing
-  it on the nodes. Full playbook runs include
-  TLS installation unless `proxmox_tls_enabled=false`.
+  and administrator-key changes. `--check` skips TLS bundle retrieval and
+  deployment; it can still run the configured SSH authentication. Full playbook
+  runs include TLS installation unless `proxmox_tls_enabled=false`.
 - The controller identity needs read access to
   `secret/data/infra/proxmox/tls/proxmox.int.tkbx.us`. Review/apply the
   `ansible-approle` grant in `terraform/vault/policies.tf` before using an
