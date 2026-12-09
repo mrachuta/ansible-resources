@@ -1,50 +1,113 @@
 #!/usr/bin/env bash
-
 # {{ ansible_managed }}
 
-set -euo pipefail
+{% raw %}
+# Track a continuously nonempty update backlog, not individual package versions.
+set +x
+set -Eeuo pipefail
+umask 077
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C
+state_dir="/var/lib/node_exporter"
+state="${state_dir}/.node_os_updates_pending_since"
+exec 9>"${state_dir}/.node_os_updates_metrics.lock"
+flock -n 9 || exit 0
+workdir="$(mktemp -d "${state_dir}/.node_os_updates.XXXXXX")"
+now="$(date +%s)"
+stage="initialization"
 
-# Set the directory for Prometheus metrics
-METRICS_DIR="/var/lib/node_exporter/textfile_collector"
-PROM_FILE="$METRICS_DIR/node_updates.prom"
-TMP_FILE="$PROM_FILE.$$"
+finish() {
+    local rc=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    {
+        if (( rc == 0 )); then cat "${workdir}/pending.prom"; fi
+        printf '# HELP node_os_updates_metrics_success Whether the latest collection succeeded.\n# TYPE node_os_updates_metrics_success gauge\nnode_os_updates_metrics_success %s\n' "$((rc == 0))"
+        printf '# HELP node_os_updates_metrics_last_run_timestamp_seconds Unix timestamp of the latest collection attempt.\n# TYPE node_os_updates_metrics_last_run_timestamp_seconds gauge\nnode_os_updates_metrics_last_run_timestamp_seconds %s\n' "$now"
+    } > "${workdir}/metrics.prom"
+    chmod 0644 "${workdir}/metrics.prom" &&
+        mv -fT -- "${workdir}/metrics.prom" "${state_dir}/textfile_collector/node_updates.prom" || rc=1
+    rm -rf -- "$workdir"
+    if (( rc != 0 )); then
+        printf 'ERROR: OS update collection failed during %s (exit %s)\n' "$stage" "$rc" >&2
+        logger -t node_os_updates_metrics -- "ERROR: Collection failed during ${stage} (exit ${rc})" || true
+    else
+        logger -t node_os_updates_metrics -- "OS update metrics collected" || true
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Ensure the metrics directory exists
-mkdir -p "$METRICS_DIR"
-
-# Determine the package manager and get update counts
-if command -v apt-get &> /dev/null; then
-    # For Debian/Ubuntu
-    # Update package list silently
-    apt-get update -qq > /dev/null
-    
-    # Get the number of upgradable packages
-    UPDATES=$(apt-get -s upgrade | grep -P '^\d+ upgraded' | cut -d' ' -f1 || true)
-    # Get security-specific updates
-    SECURITY_UPDATES=$(apt-get -s upgrade | grep -ci security || true)
-
-elif command -v dnf &> /dev/null; then
-    # For RHEL/CentOS 8+, Fedora, OL
-    UPDATES=$(dnf list updates | grep -A9999 "Available Upgrades" | tail -n +2 | wc -l || true)
-    SECURITY_UPDATES=$(dnf list updates --security | grep -A9999 "Available Upgrades" | tail -n +2 | wc -l || true)
+declare -A packages=()
+if command -v apt-get >/dev/null 2>&1; then
+    stage="APT repository refresh"
+    timeout 300 apt-get -qq update -o APT::Update::Error-Mode=any >"${workdir}/refresh.log" 2>&1
+    stage="APT safe upgrade simulation"
+    # Match install-updates.yml: respect phasing and holds, allow new
+    # dependencies, and refuse removals. Count only upgraded packages.
+    timeout 120 apt-get -s --with-new-pkgs --no-remove upgrade >"${workdir}/list" 2>"${workdir}/query.log"
+    pattern='^(0|[1-9][0-9]*) upgraded, [0-9]+ newly installed, 0 to remove and [0-9]+ not upgraded\.$'
+    count=''
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $pattern ]]; then
+            [[ -z "$count" ]] || exit 1
+            count=${BASH_REMATCH[1]}
+        fi
+    done < "${workdir}/list"
+    [[ -n "$count" ]] || exit 1
+elif command -v dnf >/dev/null 2>&1; then
+    stage="DNF update query"
+    rc=0
+    timeout 300 dnf -q --refresh --setopt=skip_if_unavailable=False \
+        '--setopt=*.skip_if_unavailable=False' --setopt=obsoletes=False check-update \
+        >"${workdir}/list" 2>"${workdir}/query.log" || rc=$?
+    (( rc == 0 || rc == 100 )) || exit 1
+    pattern='^([a-zA-Z0-9+_.-]+\.[a-zA-Z0-9_]+)([[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+)?[[:space:]]*$'
+    continuation='^[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*$'
+    wrapped=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        # DNF prints installed-versus-running kernel notices to stdout, even -q.
+        [[ "$line" == "Security: "*" is an installed security update" ||
+           "$line" == "Security: "*" is the currently running version" ]] && continue
+        if [[ "$line" =~ $pattern ]] && (( wrapped == 0 )); then
+            packages["${BASH_REMATCH[1]}"]=1
+            [[ -n "${BASH_REMATCH[2]:-}" ]] || wrapped=1
+        elif (( wrapped == 1 )) && [[ "$line" =~ $continuation ]]; then
+            wrapped=0
+        else
+            exit 1
+        fi
+    done < "${workdir}/list"
+    (( wrapped == 0 && ((rc == 100 && ${#packages[@]} > 0) || (rc == 0 && ${#packages[@]} == 0)) )) || exit 1
+    count=${#packages[@]}
 else
-    echo "No supported package manager found."
+    stage="package manager discovery (APT or DNF required)"
     exit 1
 fi
 
-# Ensure values are numbers, default to 0 if empty
-UPDATES=${UPDATES:-0}
-SECURITY_UPDATES=${SECURITY_UPDATES:-0}
-
-# Create the metrics file content
-# Use a temporary file and atomic move to prevent partial reads
-cat <<EOF > "$TMP_FILE"
-# HELP node_os_updates_pending Number of pending OS updates.
+stage="backlog timestamp"
+since=0
+if [[ -f "$state" ]]; then
+    since="$(cat "$state")"
+    [[ "$since" =~ ^(0|[1-9][0-9]{0,11})$ ]] && (( since <= now )) || exit 1
+fi
+if (( count == 0 )); then
+    since=0
+elif (( since == 0 )); then
+    since=$now
+fi
+printf '%s\n' "$since" > "${workdir}/since"
+mv -fT -- "${workdir}/since" "$state"
+cat > "${workdir}/pending.prom" <<METRICS
+# HELP node_os_updates_pending Number of installed packages with pending updates (APT: selected by the safe upgrade simulation; DNF: available).
 # TYPE node_os_updates_pending gauge
-node_os_updates_pending{type="all"} $UPDATES
-node_os_updates_pending{type="security"} $SECURITY_UPDATES
-EOF
-
-# Atomically move the temporary file to its final destination
-mv "$TMP_FILE" "$PROM_FILE"
-chmod 775 "$PROM_FILE"
+node_os_updates_pending{type="all"} ${count}
+# HELP node_os_updates_pending_since_timestamp_seconds First detection of the current nonempty backlog, or zero.
+# TYPE node_os_updates_pending_since_timestamp_seconds gauge
+node_os_updates_pending_since_timestamp_seconds ${since}
+METRICS
+{% endraw %}

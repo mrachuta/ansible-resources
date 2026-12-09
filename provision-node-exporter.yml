@@ -1,14 +1,42 @@
 - name: Provision node-exporter
   hosts: "{{ target_hosts | default('remote') }}"
   become: true
-  gather_facts: "{{ not (ansible_use_vault_for_authentication | default(false) | bool) }}"
+  gather_facts: false
   pre_tasks:
     - name: "Configure Vault authentication"
-      when: ansible_use_vault_for_authentication | default(false) | bool
+      when: homelab_use_vault_for_authentication | default(false) | bool
       ansible.builtin.include_role:
         name: vm_vault_authentication
+        apply:
+          tags:
+            - always
       vars:
-        vm_vault_authentication_vault_secret_path: "infra/ansible"
+        vm_vault_authentication_gather_facts: false
+      tags:
+        - always
+
+    - name: Gather facts after configuring the connection
+      ansible.builtin.setup:
+      tags:
+        - always
+
+    - name: Read Node Exporter TLS from Vault
+      when: "'kubernetes_nodes' not in group_names"
+      ansible.builtin.set_fact:
+        node_exporter_prov_tls_record: >-
+          {{ lookup('community.hashi_vault.vault_kv2_get',
+          node_exporter_prov_vault_tls_path, engine_mount_point=node_exporter_prov_vault_kv_mount).secret }}
+      no_log: true
+
+    - name: Require the Node Exporter certificate, key and CA
+      when: "'kubernetes_nodes' not in group_names"
+      ansible.builtin.assert:
+        that:
+          - node_exporter_prov_tls_record.cert | default('') | length > 0
+          - node_exporter_prov_tls_record.key | default('') | length > 0
+          - node_exporter_prov_tls_record.ca | default('') | length > 0
+        fail_msg: The Node Exporter Vault record must contain cert, key and ca.
+      no_log: true
 
     - name: "Gather system user and group facts"
       ansible.builtin.getent:
@@ -36,7 +64,15 @@
         create_home: false
       become: true
 
-    - name: Ensure /var/lib/node_exporter/textfile_collector" exists
+    - name: Protect the root-executed collector directory
+      ansible.builtin.file:
+        path: /var/lib/node_exporter
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Ensure the textfile collector directory exists
       ansible.builtin.file:
         path: "/var/lib/node_exporter/textfile_collector"
         state: directory
@@ -45,7 +81,7 @@
         mode: "0775"
 
     - name: Create node_exporter cert dir
-      when: "'kubernetes' not in group_names"
+      when: "'kubernetes_nodes' not in group_names"
       ansible.builtin.file:
         path: "/etc/node_exporter"
         state: directory
@@ -53,39 +89,70 @@
         group: node-exp
         mode: "0775"
 
-    - name: Copy certs
-      when: "'kubernetes' not in group_names"
+    - name: Install Node Exporter TLS files
+      when: "'kubernetes_nodes' not in group_names"
       ansible.builtin.copy:
-        src: "secrets/static/node_exporter/{{ item }}"
-        dest: "/etc/node_exporter/{{ item | basename }}"
-        owner: node-exp
+        content: "{{ node_exporter_prov_tls_record[item.field] }}"
+        dest: "/etc/node_exporter/{{ item.name }}"
+        owner: root
         group: node-exp
-        mode: "0740"
+        mode: "{{ item.mode }}"
       loop:
-        - "{{ inventory_hostname }}/{{ inventory_hostname }}.crt"
-        - "{{ inventory_hostname }}/{{ inventory_hostname }}.key"
+        - {name: "{{ inventory_hostname }}.crt", field: cert, mode: '0644'}
+        - {name: "{{ inventory_hostname }}.key", field: key, mode: '0640'}
+        - {name: ca.crt, field: ca, mode: '0644'}
+      no_log: true
+      diff: false
 
   roles:
     - role: prometheus.prometheus.node_exporter
-      when: "'kubernetes' not in group_names"
+      when: "'kubernetes_nodes' not in group_names"
       node_exporter_textfile_dir: "/var/lib/node_exporter/textfile_collector"
+      node_exporter_tls_server_config:
+        cert_file: "/etc/node_exporter/{{ inventory_hostname }}.crt"
+        key_file: "/etc/node_exporter/{{ inventory_hostname }}.key"
+        client_auth_type: RequireAndVerifyClientCert
+        client_ca_file: /etc/node_exporter/ca.crt
+        client_allowed_sans: "{{ node_exporter_prov_client_allowed_sans }}"
 
   tasks:
-    - name: Copy script to generate node_os_updates metrics to remote
+    - name: Require a supported OS update backend
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] in ['Debian', 'RedHat']
+        fail_msg: The OS update collector requires a Debian-family APT or RedHat-family DNF system.
+
+    - name: Install OS update collector dependencies
+      ansible.builtin.package:
+        name: >-
+          {{ ['bash', 'coreutils', 'util-linux'] +
+          (['cron'] if ansible_facts['os_family'] == 'Debian' else ['cronie']) }}
+        state: present
+
+    - name: Install the root-executed OS update collector
       ansible.builtin.template:
         src: resources/node_exporter/node_os_updates_metrics.sh.j2
         dest: /var/lib/node_exporter/node_os_updates_metrics.sh
-        owner: node-exp
-        group: node-exp
-        mode: '0740'
+        owner: root
+        group: root
+        mode: '0750'
 
-    - name: Create a cron entry to run script periodically
+    - name: Remove the legacy root crontab entry
       ansible.builtin.cron:
         name: "Post node_os_updates metrics"
-        minute: "0"
-        hour: "*/4"
-        day: "*"
-        month: "*"
-        weekday: "*"
-        job: "/var/lib/node_exporter/node_os_updates_metrics.sh"
         user: root
+        state: absent
+
+    - name: Install the OS update collector schedule
+      ansible.builtin.template:
+        src: resources/node_exporter/node_os_updates_metrics.cron.j2
+        dest: /etc/cron.d/node_os_updates_metrics
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Enable the cron service
+      ansible.builtin.systemd_service:
+        name: "{{ 'cron' if ansible_facts['os_family'] == 'Debian' else 'crond' }}"
+        state: started
+        enabled: true
