@@ -1,0 +1,85 @@
+---
+- name: Prepare all selected hosts for OS updates
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+  become: true
+  # Mitogen issue for connection: local, forced to linear: https://github.com/mitogen-hq/mitogen/issues/849
+  strategy: linear
+  any_errors_fatal: true
+
+  tasks:
+    # Resolve every connection before upgrades can restart the distribution Vault.
+    - name: Configure Vault authentication
+      when: homelab_use_vault_for_authentication | default(false) | bool
+      ansible.builtin.include_role:
+        name: vm_vault_authentication
+        apply:
+          tags:
+            - always
+      vars:
+        vm_vault_authentication_gather_facts: false
+      tags:
+        - always
+
+    - name: Gather facts after configuring the connection
+      ansible.builtin.setup:
+      tags:
+        - always
+
+    - name: Require a supported package manager before updating any host
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['pkg_mgr'] in ['apt', 'dnf', 'dnf5']
+        fail_msg: >-
+          This playbook supports APT and DNF hosts only.
+          No upgrade has started; correct the target selection or add support
+          for {{ ansible_facts['pkg_mgr'] }} before continuing.
+      tags:
+        - always
+
+- name: Install available OS package updates
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+  become: true
+  # Mitogen issue for connection: local, forced to linear: https://github.com/mitogen-hq/mitogen/issues/849
+  strategy: linear
+
+  tasks:
+    - name: Refresh APT metadata and safely upgrade installed packages
+      when: ansible_facts['pkg_mgr'] == 'apt'
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: safe
+        force_apt_get: true
+        fail_on_autoremove: true
+        allow_change_held_packages: false
+        lock_timeout: 600
+
+    - name: Refresh DNF metadata and upgrade installed packages
+      when: ansible_facts['pkg_mgr'] in ['dnf', 'dnf5']
+      ansible.builtin.dnf:
+        name: '*'
+        state: latest
+        update_only: true
+        update_cache: true
+        allowerasing: false
+        autoremove: false
+        lock_timeout: 600
+
+    - name: Check the Debian reboot-required marker
+      when: ansible_facts['pkg_mgr'] == 'apt'
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+        get_checksum: false
+        get_mime: false
+      register: os_updates_reboot_required
+
+    - name: Report reboot status without rebooting
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('Reboot required: ' ~ (os_updates_reboot_required.stat.exists | string))
+             if ansible_facts['pkg_mgr'] == 'apt'
+             else 'Reboot requirement is not automatically determined for DNF hosts.' }}
+          No automatic reboot is performed.
+          {{ 'Check mode uses the current package metadata; reboot status reflects the current host, not a predicted upgrade.'
+             if ansible_check_mode else 'Review service and kernel restart requirements before rebooting manually.' }}
