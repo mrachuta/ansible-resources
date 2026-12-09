@@ -1,7 +1,13 @@
 ---
-# The role has no effect until both values below are set by its caller.
+# Shared automation identity; callers can override the record and field mapping.
 vm_vault_authentication_use_vault: true
-vm_vault_authentication_vault_secret_path: my/secrets/path
+vm_vault_authentication_vault_kv_mount: "{{ homelab_vault_kv_mount }}"
+vm_vault_authentication_vault_secret_path: infra/ansible
+# Preserve legacy callers; infrastructure playbooks gather their own facts.
+vm_vault_authentication_gather_facts: true
 
 vm_vault_authentication_username_key: "ansible_username"
 vm_vault_authentication_ssh_private_key_key: "ansible_ssh_private_key"
+# For password-based access, set the private-key field name to an empty string.
+vm_vault_authentication_password_key: ""
+vm_vault_authentication_become_password_key: ""
