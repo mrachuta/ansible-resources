@@ -5,7 +5,12 @@
   gather_facts: false
   roles:
     - vm_configuration
-
+# Prerequisites:
+# ssh-keygen -R vm-dev-hlab-pmx-rheltest-01
+# ssh-keygen -R vm-dev-hlab-pmx-ubutest-01
+# ssh-keyscan vm-dev-hlab-pmx-ubutest-01 >> ~/.ssh/known_hosts
+# ssh-keyscan vm-dev-hlab-pmx-rheltest-01 >> ~/.ssh/known_hosts
+#
 # Example run:
 # ansible-playbook -i inventory/default.yml \
 # -e "target_hosts=myhosts" --skip-tags vmc.setup-accounts-and-privileges \
@@ -13,15 +18,20 @@
 # configure-vm.yml
 #
 # First configuration of dynamically discovered VM(s), using the one-time
-# default account written by Terraform to Vault:
+# default account written by Terraform to Vault. Select dev or prd explicitly:
 # ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
-# -e "target_hosts=capmox" -e "vm_configuration_use_vault=true" \
-# -e "vm_configuration_use_vault_default_user=true" configure-vm.yml
+# -e "target_hosts=aicenter" -e "homelab_use_vault_for_authentication=true" \
+# -e "vm_configuration_bootstrap=true" -e vm_configuration_environment=dev configure-vm.yml
 #
 # Subsequent runs with the technical user credentials stored in infra/ansible:
 # ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
-# -e "target_hosts=capmox" -e "vm_configuration_use_vault=true" \
-# -e "vm_configuration_use_vault_default_user=false" configure-vm.yml
+# -e "target_hosts=capmox" -e "homelab_use_vault_for_authentication=true" \
+# -e vm_configuration_environment=prd configure-vm.yml
+#
+# First provisioning without Vault (omit -k/-K for key/passwordless-sudo access):
+# ansible-playbook -i inventory/default.yml -e "target_hosts=myhost" \
+# -e "vm_configuration_bootstrap=true" -e "homelab_use_vault_for_authentication=false" \
+# -u initial-user -k -K configure-vm.yml
 #
 # Example run to create users only:
 # ansible-playbook -i inventory/default.yml \
@@ -31,6 +41,7 @@
 #
 # Example run against localhost:
 # ansible-playbook -i inventory/default.yml \
-# -e "target_hosts=wsl" --connection=local --skip-tags="vmc.setup-accounts-and-privileges" \
+# -e "target_hosts=wsl" -e "homelab_use_vault_for_authentication=false" \
+# --connection=local --skip-tags="vmc.setup-accounts-and-privileges" \
 # --skip-tags="vmc.configure-security" --skip-tags="vmc.configure-sshd" --diff \
 # configure-vm.yml

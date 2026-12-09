@@ -2,6 +2,10 @@
 - name: "[04.01] Include dev-sec ssh_hardening role"
   ansible.builtin.include_role:
     name: ssh_hardening
+    apply:
+      tags:
+        - vmc.configure-sshd
+        - vmc.04.01
   vars:
     ssh_client_hardening: "{{ vm_configuration_ssh_client_hardening }}"
     ssh_server_ports: "{{ vm_configuration_ssh_server_ports }}"

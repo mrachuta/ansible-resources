@@ -1,23 +1,24 @@
 ---
-- name: "[00.01] Validate Vault connection mode"
-  when: vm_configuration_use_vault_default_user | bool
+- name: "[00.01] Validate configuration interface"
   delegate_to: localhost
-  run_once: true
   become: false
   ansible.builtin.assert:
     that:
-      - vm_configuration_use_vault | bool
+      - vm_configuration_use_vault is not defined
+      - vm_configuration_use_vault_default_user is not defined
     fail_msg: >-
-      vm_configuration_use_vault_default_user=true requires
-      vm_configuration_use_vault=true.
+      Replace vm_configuration_use_vault with homelab_use_vault_for_authentication
+      and vm_configuration_store_credentials_in_vault. Replace
+      vm_configuration_use_vault_default_user with vm_configuration_bootstrap.
   tags:
+    - always
     - vmc.pre-tasks
     - vmc.00.01
 
 - name: "[00.02] Use bootstrap credentials from Vault for the initial connection"
   when:
-    - vm_configuration_use_vault | bool
-    - vm_configuration_use_vault_default_user | bool
+    - homelab_use_vault_for_authentication | default(false) | bool
+    - vm_configuration_bootstrap | bool
   delegate_to: localhost
   become: false
   ansible.builtin.set_fact:
@@ -43,64 +44,46 @@
     vm_configuration_bootstrap_credentials: >-
       {{ lookup(
         'community.hashi_vault.vault_kv2_get',
-        'resources/' ~ inventory_hostname.split('-')[1] ~ '/vm/' ~ inventory_hostname,
-        engine_mount_point='secret'
+        vm_configuration_vault_auth_path,
+        engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))
       ).secret }}
   no_log: true
   tags:
+    - always
     - vmc.pre-tasks
     - vmc.00.02
 
-- name: "[00.04] Read managed Ansible credentials from Vault"
+- name: "[00.04] Configure managed-user access using shared Vault authentication"
   when:
-    - vm_configuration_use_vault | bool
-    - not (vm_configuration_use_vault_default_user | bool)
-  delegate_to: localhost
-  delegate_facts: true
-  run_once: true
-  become: false
-  ansible.builtin.set_fact:
-    vm_configuration_ansible_vault_credentials: >-
-      {{ lookup(
-        'community.hashi_vault.vault_kv2_get',
-        'infra/ansible',
-        engine_mount_point='secret'
-      ).secret }}
-  no_log: true
+    - homelab_use_vault_for_authentication | default(false) | bool
+    - not (vm_configuration_bootstrap | bool)
+  ansible.builtin.include_role:
+    name: vm_vault_authentication
+    apply:
+      tags:
+        - always
+        - vmc.pre-tasks
+        - vmc.00.04
+        - vmc.00.05
+  vars:
+    vm_vault_authentication_gather_facts: false
   tags:
+    - always
     - vmc.pre-tasks
     - vmc.00.04
-
-- name: "[00.05] Use managed Ansible credentials for the connection"
-  when:
-    - vm_configuration_use_vault | bool
-    - not (vm_configuration_use_vault_default_user | bool)
-  delegate_to: localhost
-  become: false
-  ansible.builtin.set_fact:
-    ansible_user: "{{ hostvars['localhost'].vm_configuration_ansible_vault_credentials.ansible_username }}"
-    # ssh_agent=auto stores this key only in an ephemeral agent.
-    # trim plus the explicit newline also accepts keys written to
-    # Vault through shell command substitution.
-    ansible_ssh_private_key: >-
-      {{ hostvars['localhost'].vm_configuration_ansible_vault_credentials.ansible_ssh_private_key | trim }}{{ '\n' }}
-    ansible_password: null
-    ansible_become_password: null
-  no_log: true
-  tags:
-    - vmc.pre-tasks
     - vmc.00.05
 
 - name: "[00.06] Gather facts after configuring the connection"
   ansible.builtin.setup:
   tags:
+    - always
     - vmc.pre-tasks
     - vmc.00.06
 
 - name: "[00.07] Register RHEL system with Red Hat Subscription Management"
   when:
     - ansible_facts["distribution"] == "RedHat"
-    - vm_configuration_use_vault | bool
+    - homelab_use_vault_for_authentication | default(false) | bool
     - not ansible_check_mode
   community.general.redhat_subscription:
     state: present
@@ -112,7 +95,7 @@
       {{ lookup(
         'community.hashi_vault.vault_kv2_get',
         'infra/ansible',
-        engine_mount_point='secret'
+        engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))
       ).secret }}
   no_log: true
   tags:
