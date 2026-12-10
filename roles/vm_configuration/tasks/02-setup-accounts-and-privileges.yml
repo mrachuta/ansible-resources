@@ -86,34 +86,38 @@
 - name: "Create default user and configure it"
   when: vm_configuration_create_default_user | bool
   block:
-    - name: "[02.10] Save generated default-user credentials in Vault"
+    - name: Persist generated default-user credentials in Vault
       when:
         - vm_configuration_default_user not in ansible_facts['getent_passwd']
         - vm_configuration_store_credentials_in_vault | bool
         - not ansible_check_mode
       delegate_to: localhost
       become: false
-      community.hashi_vault.vault_kv2_write:
-        url: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ADDR') }}"
-        auth_method: approle
-        mount_point: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_MOUNT_POINT') | default('approle', true) }}"
-        role_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ROLE_ID') }}"
-        secret_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_SECRET_ID') }}"
-        path: "{{ vm_configuration_vault_auth_path }}"
-        engine_mount_point: "{{ vm_configuration_vault_kv_mount | default('secret') }}"
-        data: >-
-          {{ vm_configuration_vm_access_secret | combine({
-               'default_user_username': vm_configuration_default_user,
-               'default_user_password': vm_configuration_generated_password
-             }) }}
-      vars:
-        vm_configuration_vm_access_secret: >-
-          {{ lookup('community.hashi_vault.vault_kv2_get', vm_configuration_vault_auth_path,
-                    engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))).secret }}
       no_log: true
       tags:
         - vmc.setup-accounts-and-privileges
         - vmc.02.10
+      block:
+        - name: "[02.10] Read the existing VM access record from Vault"
+          ansible.builtin.set_fact:
+            vm_configuration_vm_access_secret: >-
+              {{ lookup('community.hashi_vault.vault_kv2_get', vm_configuration_vault_auth_path,
+                        engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))).secret }}
+
+        - name: "[02.10] Save generated default-user credentials in Vault"
+          community.hashi_vault.vault_kv2_write:
+            url: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ADDR') }}"
+            auth_method: approle
+            mount_point: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_MOUNT_POINT') | default('approle', true) }}"
+            role_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ROLE_ID') }}"
+            secret_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_SECRET_ID') }}"
+            path: "{{ vm_configuration_vault_auth_path }}"
+            engine_mount_point: "{{ vm_configuration_vault_kv_mount | default('secret') }}"
+            data: >-
+              {{ vm_configuration_vm_access_secret | combine({
+                   'default_user_username': vm_configuration_default_user,
+                   'default_user_password': vm_configuration_generated_password
+                 }) }}
 
     - name: "[02.11] Create default user"
       ansible.builtin.user:

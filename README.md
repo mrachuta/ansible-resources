@@ -225,24 +225,15 @@ ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
   the run before the next node. Only pveproxy is restarted, not guests or the
   Proxmox cluster services; generated `pve-ssl` certificates and the cluster CA
   are not changed.
-- TLS settings live in the ignored `group_vars/proxmox_nodes.yml`:
-  `proxmox_tls_enabled: true`,
-  `proxmox_vault_tls_path: infra/proxmox/tls/proxmox.int.tkbx.us`, and
-  `proxmox_tls_hostname: "{{ ansible_facts.fqdn }}"`. Set a per-host
-  `proxmox_tls_hostname` if the node's reported FQDN differs from its certificate
-  DNS name. The KV v2 mount is `secret`; the record must contain `cert` (full
+- TLS settings live in the ignored `group_vars/proxmox_nodes.yml`: enable
+  installation with `proxmox_tls_enabled` and select the record with
+  `proxmox_vault_tls_path`. The KV v2 mount is `secret`; the record must contain `cert` (full
   chain) and `key` (unencrypted private key). TLS lookup uses the controller's
   existing Vault authentication even if Vault-backed SSH is disabled.
-- Requires OpenSSL, trusted issuer roots and a running Proxmox cluster
-  filesystem on each node. The playbook does not prevalidate the staged bundle
-  or back up the previous certificate and key. Staged files are protected and
-  removed even after failures.
-- Unchanged custom files do not trigger installation or restart. The playbook
-  verifies the served certificate over verified local TLS before advancing,
-  including on unchanged runs. A failed activation is not rolled back
-  automatically; review the failure, then rerun with
-  `-e proxmox_tls_force_install=true` to retry installation/restart even if the
-  installed files already match Vault.
+- Every TLS run installs the Vault bundle and requests a `pveproxy` restart,
+  even when the certificate and key are unchanged. The playbook does not add
+  backups, validation probes, or automatic rollback. It removes the protected
+  temporary files required by `pvenode` even after an installation failure.
 - For certificate-only installation, run from this directory:
 
   ```sh
