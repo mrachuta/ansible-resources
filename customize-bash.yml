@@ -1,10 +1,10 @@
 - name: "Run role bash_customization"
   hosts: "{{ target_hosts | default('all') }}"
   become: true
-  gather_facts: "{{ not (ansible_use_vault_for_authentication | default(false) | bool) }}"
+  gather_facts: "{{ not (homelab_use_vault_for_authentication | default(false) | bool) }}"
   pre_tasks:
     - name: "Configure Vault authentication"
-      when: ansible_use_vault_for_authentication | default(false) | bool
+      when: homelab_use_vault_for_authentication | default(false) | bool
       ansible.builtin.include_role:
         name: vm_vault_authentication
       vars:
@@ -23,5 +23,5 @@
 #
 # Example run with vault
 # ansible-playbook -i inventory/default.yml -i inventory/proxmox.proxmox.yml \
-# -e target_hosts=proxmox -e ansible_use_vault_for_authentication=true \
+# -e target_hosts=proxmox -e homelab_use_vault_for_authentication=true \
 # customize-bash.yml

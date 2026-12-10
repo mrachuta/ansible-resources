@@ -31,9 +31,9 @@
     - vmc.02.04
 
 - name: "[02.05] Generate password for default user"
-  when: vm_configuration_create_default_user | bool and vm_configuration_default_user not in ansible_facts["getent_passwd"].keys()
+  when: vm_configuration_create_default_user | bool and vm_configuration_default_user not in ansible_facts['getent_passwd']
   ansible.builtin.set_fact:
-    vm_configuration_generated_password: "{{ lookup('password', '/dev/null length=16 chars=ascii_letters,digits') }}"
+    vm_configuration_generated_password: "{{ lookup('ansible.builtin.password', '/dev/null length=16 chars=ascii_letters,digits') }}"
   no_log: true
   tags:
     - vmc.setup-accounts-and-privileges
@@ -86,17 +86,54 @@
 - name: "Create default user and configure it"
   when: vm_configuration_create_default_user | bool
   block:
-    # Create user and allow to alter params
-    - name: "[02.10] Create default user"
+    - name: Persist generated default-user credentials in Vault
+      when:
+        - vm_configuration_default_user not in ansible_facts['getent_passwd']
+        - vm_configuration_store_credentials_in_vault | bool
+        - not ansible_check_mode
+      delegate_to: localhost
+      become: false
+      no_log: true
+      tags:
+        - vmc.setup-accounts-and-privileges
+        - vmc.02.10
+      block:
+        - name: "[02.10] Read the existing VM access record from Vault"
+          ansible.builtin.set_fact:
+            vm_configuration_vm_access_secret: >-
+              {{ lookup('community.hashi_vault.vault_kv2_get', vm_configuration_vault_auth_path,
+                        engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))).secret }}
+
+        - name: "[02.10] Save generated default-user credentials in Vault"
+          community.hashi_vault.vault_kv2_write:
+            url: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ADDR') }}"
+            auth_method: approle
+            mount_point: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_MOUNT_POINT') | default('approle', true) }}"
+            role_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ROLE_ID') }}"
+            secret_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_SECRET_ID') }}"
+            path: "{{ vm_configuration_vault_auth_path }}"
+            engine_mount_point: "{{ vm_configuration_vault_kv_mount | default('secret') }}"
+            data: >-
+              {{ vm_configuration_vm_access_secret | combine({
+                   'default_user_username': vm_configuration_default_user,
+                   'default_user_password': vm_configuration_generated_password
+                 }) }}
+
+    - name: "[02.11] Create default user"
       ansible.builtin.user:
         name: "{{ vm_configuration_default_user }}"
         state: present
         shell: /bin/bash
+        password: >-
+          {{ (vm_configuration_generated_password | password_hash('sha512', rounds=5000))
+             if vm_configuration_default_user not in ansible_facts['getent_passwd'] else omit }}
+        update_password: on_create
+      no_log: true
       tags:
         - vmc.setup-accounts-and-privileges
-        - vmc.02.10
+        - vmc.02.11
 
-    - name: "[02.11] Add default user to sudo"
+    - name: "[02.12] Add default user to sudo"
       when: "(vm_configuration_add_default_user_to_sudo | bool) and ('sudo' in ansible_facts[\"getent_group\"].keys())"
       ansible.builtin.user:
         name: "{{ vm_configuration_default_user }}"
@@ -104,25 +141,14 @@
         state: present
       tags:
         - vmc.setup-accounts-and-privileges
-        - vmc.02.11
+        - vmc.02.12
 
-    - name: "[02.12] Add default user to wheel"
+    - name: "[02.13] Add default user to wheel"
       when: "(vm_configuration_add_default_user_to_sudo | bool) and ('wheel' in ansible_facts[\"getent_group\"].keys())"
       ansible.builtin.user:
         name: "{{ vm_configuration_default_user }}"
         groups: wheel
         state: present
-      tags:
-        - vmc.setup-accounts-and-privileges
-        - vmc.02.12
-
-    # Do not change password if user already exist
-    - name: "[02.13] Alter default user password"
-      when: vm_configuration_default_user not in ansible_facts["getent_passwd"].keys()
-      ansible.builtin.user:
-        name: "{{ vm_configuration_default_user }}"
-        password: "{{ vm_configuration_generated_password | password_hash('sha512', rounds=5000) }}"
-      no_log: true
       tags:
         - vmc.setup-accounts-and-privileges
         - vmc.02.13
@@ -139,8 +165,7 @@
         - vmc.02.14
 
     - name: "[02.15] Ensure local secrets directory exists"
-      when: not (vm_configuration_use_vault | bool)
-      run_once: true
+      when: not (vm_configuration_store_credentials_in_vault | bool)
       delegate_to: localhost
       become: false
       ansible.builtin.file:
@@ -152,10 +177,9 @@
         - vmc.02.15
 
     - name: "[02.16] Check if password for default user is already saved locally"
-      when: >-
-        vm_configuration_create_default_user | bool and
-        vm_configuration_default_user not in ansible_facts["getent_passwd"].keys() and
-        not (vm_configuration_use_vault | bool)
+      when:
+        - vm_configuration_default_user not in ansible_facts['getent_passwd']
+        - not (vm_configuration_store_credentials_in_vault | bool)
       delegate_to: localhost
       become: false
       ansible.builtin.stat:
@@ -166,53 +190,19 @@
         - vmc.02.16
 
     - name: "[02.17] Save generated default-user password locally"
-      when: >
-        vm_configuration_create_default_user | bool and
-        vm_configuration_default_user not in ansible_facts["getent_passwd"].keys() and
-        not (vm_configuration_use_vault | bool) and
-        not vm_configuration_password_file.stat.exists
+      when:
+        - vm_configuration_default_user not in ansible_facts['getent_passwd']
+        - not (vm_configuration_store_credentials_in_vault | bool)
+        - not vm_configuration_password_file.stat.exists
+        - not ansible_check_mode
       delegate_to: localhost
       become: false
       ansible.builtin.copy:
         content: "{{ vm_configuration_generated_password }}"
         dest: "{{ vm_configuration_default_user_password_download_path }}"
         mode: "0600"
-      no_log: false
+      no_log: true
+      diff: false
       tags:
         - vmc.setup-accounts-and-privileges
         - vmc.02.17
-
-    - name: "[02.18] Save generated default-user credentials in Vault"
-      when: >-
-        vm_configuration_create_default_user | bool and
-        vm_configuration_default_user not in ansible_facts["getent_passwd"].keys() and
-        vm_configuration_use_vault | bool
-      delegate_to: localhost
-      become: false
-      community.hashi_vault.vault_kv2_write:
-        url: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ADDR') }}"
-        auth_method: approle
-        mount_point: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_MOUNT_POINT') | default('approle', true) }}"
-        role_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ROLE_ID') }}"
-        secret_id: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_SECRET_ID') }}"
-        path: "resources/{{ inventory_hostname.split('-')[1] }}/vm/{{ inventory_hostname }}"
-        engine_mount_point: secret
-        read_before_write: true
-        data: >-
-          {{
-            vm_configuration_vm_access_secret | combine({
-              'default_user_username': vm_configuration_default_user,
-              'default_user_password': vm_configuration_generated_password
-            })
-          }}
-      vars:
-        vm_configuration_vm_access_secret: >-
-          {{ lookup(
-            'community.hashi_vault.vault_kv2_get',
-            'resources/' ~ inventory_hostname.split('-')[1] ~ '/vm/' ~ inventory_hostname,
-            engine_mount_point='secret'
-          ).secret }}
-      no_log: true
-      tags:
-        - vmc.setup-accounts-and-privileges
-        - vmc.02.18

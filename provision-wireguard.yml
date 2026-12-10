@@ -1,6 +1,6 @@
 ---
 - name: Install and configure WireGuard
-  hosts: "{{ target_hosts | default('wireguard') }}"
+  hosts: "{{ target_hosts | default('wireguard_servers') }}"
   become: true
   gather_facts: false
 
@@ -17,19 +17,24 @@
 
   pre_tasks:
     - name: "Configure Vault authentication"
-      when: ansible_use_vault_for_authentication | default(false) | bool
+      when: homelab_use_vault_for_authentication | default(false) | bool
       ansible.builtin.include_role:
         name: vm_vault_authentication
+        apply:
+          tags:
+            - always
       vars:
-        vm_vault_authentication_vault_secret_path: "infra/ansible"
+        vm_vault_authentication_gather_facts: false
+      tags:
+        - always
 
     - name: Read WireGuard configuration from Vault
       ansible.builtin.set_fact:
-        wireguard_vault_secret: >-
+        wireguard_prov_vault_secret: >-
           {{ lookup(
             'community.hashi_vault.vault_kv2_get',
-            'infra/wireguard',
-            engine_mount_point='secret'
+            wireguard_prov_vault_config_path,
+            engine_mount_point=wireguard_prov_vault_kv_mount
           ).secret }}
         cacheable: false
       delegate_to: localhost
@@ -58,27 +63,29 @@
     # This file is required by wireguard-install.sh as configuration source.
     - name: Deploy WireGuard helper configuration from Vault
       ansible.builtin.template:
-        src: resources/wireguard/params.j2
+        src: resources/wireguard_servers/params.j2
         dest: /etc/wireguard/params
         owner: root
         group: root
         mode: '0600'
+      no_log: true
+      diff: false
 
     - name: Deploy WireGuard interface configuration from Vault
       ansible.builtin.template:
-        src: resources/wireguard/wg0.conf.j2
+        src: resources/wireguard_servers/wg0.conf.j2
         dest: /etc/wireguard/wg0.conf
         owner: root
         group: root
         mode: '0600'
+      no_log: true
+      diff: false
       notify: Restart WireGuard
 
     - name: Enable IP forwarding for WireGuard
-      ansible.builtin.copy:
+      ansible.builtin.template:
+        src: resources/wireguard_servers/sysctl.conf.j2
         dest: /etc/sysctl.d/wg.conf
-        content: |
-          net.ipv4.ip_forward = 1
-          net.ipv6.conf.all.forwarding = 1
         owner: root
         group: root
         mode: '0644'

@@ -6,6 +6,10 @@
   connection: local
   gather_facts: false
   become: true
+  vars:
+    homelab_use_vault_for_authentication: false
+    vm_configuration_store_credentials_in_vault: false
+    vm_configuration_bootstrap: false
   # Unable to test ssh-hardening inside container
   # run role with following flag: --skip-tags vmc.configure-sshd
   roles:

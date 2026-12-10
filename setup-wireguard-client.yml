@@ -1,0 +1,107 @@
+---
+- name: Set up WireGuard clients from Vault
+  hosts: "{{ target_hosts | default('wireguard_clients') }}"
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Configure SSH access using the shared Ansible credentials
+      when: homelab_use_vault_for_authentication | default(false) | bool
+      ansible.builtin.include_role:
+        name: vm_vault_authentication
+        apply:
+          tags:
+            - always
+      vars:
+        vm_vault_authentication_gather_facts: false
+      tags:
+        - always
+
+    - name: Read this VM's WireGuard client configuration
+      ansible.builtin.set_fact:
+        wireguard_client_vault_secret: >-
+          {{ lookup('community.hashi_vault.vault_kv2_get',
+          wireguard_client_vault_config_path, engine_mount_point=wireguard_client_vault_kv_mount).secret }}
+      no_log: true
+
+    - name: Require a nonempty WireGuard client configuration
+      ansible.builtin.assert:
+        that:
+          - wireguard_client_vault_secret['wg0.conf'] is string
+          - wireguard_client_vault_secret['wg0.conf'] | trim | length > 0
+        fail_msg: The configured Vault record must contain a nonempty wg0.conf field.
+      no_log: true
+
+  tasks:
+    - name: Install WireGuard client packages
+      ansible.builtin.apt:
+        name: "{{ ['wireguard-tools', 'iptables'] + (['wireguard-go'] if wireguard_client_userspace | bool else []) }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install the DNS helper when required by the client configuration
+      ansible.builtin.apt:
+        name: resolvconf
+        state: present
+      when: wireguard_client_vault_secret['wg0.conf'] is search('(?m)^\s*DNS\s*=')
+
+    - name: Create the WireGuard configuration directory
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Install the WireGuard client configuration
+      ansible.builtin.template:
+        src: resources/wireguard_clients/wg0.conf.j2
+        dest: /etc/wireguard/wg0.conf
+        owner: root
+        group: root
+        mode: '0600'
+        backup: true
+      no_log: true
+      diff: false
+      notify: Restart WireGuard client
+
+    - name: Create the WireGuard userspace drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/wg-quick@.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      when: wireguard_client_userspace | bool
+
+    - name: Configure WireGuard userspace support
+      ansible.builtin.template:
+        src: resources/wireguard_clients/userspace.conf.j2
+        dest: /etc/systemd/system/wg-quick@.service.d/userspace.conf
+        owner: root
+        group: root
+        mode: '0644'
+      when: wireguard_client_userspace | bool
+      notify: Restart WireGuard client
+
+    - name: Remove the userspace drop-in for kernel-only clients
+      ansible.builtin.file:
+        path: /etc/systemd/system/wg-quick@.service.d/userspace.conf
+        state: absent
+      when: not (wireguard_client_userspace | bool)
+      notify: Restart WireGuard client
+
+    - name: Enable and start the WireGuard client
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Restart WireGuard client
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        state: restarted
+        daemon_reload: true

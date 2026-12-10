@@ -10,8 +10,8 @@
         spaceship_dns_credentials: >-
           {{ lookup(
             'community.hashi_vault.vault_kv2_get',
-            'infra/spaceship',
-            engine_mount_point='secret'
+            spaceship_vault_credentials_path,
+            engine_mount_point=spaceship_vault_kv_mount
           ).secret }}
         cacheable: false
       no_log: true
@@ -25,18 +25,20 @@
       block:
         - name: Initialize an empty list for DNS records
           ansible.builtin.set_fact:
-            desired_records: []
+            spaceship_desired_records: []
 
         - name: Build the list of 'A' records
           ansible.builtin.set_fact:
-            desired_records: "{{ desired_records + [record_to_add] }}"
+            spaceship_desired_records: "{{ spaceship_desired_records + [spaceship_record_to_add] }}"
           vars:
-            host_vars: "{{ hostvars[item] | default({}) }}"
-            record_name: "{{ host_vars.get('domain_a_record', '') | split('.' + domain_name) | first }}"
-            record_to_add:
+            spaceship_record_hostvars: "{{ hostvars[item] | default({}) }}"
+            spaceship_record_name: >-
+              {{ spaceship_record_hostvars.get('spaceship_domain_a_record', '')
+                 | split('.' + spaceship_domain_name) | first }}
+            spaceship_record_to_add:
               type: 'A'
-              name: "{{ record_name }}"
-              address: "{{ host_vars.get('ansible_host', item) }}"
+              name: "{{ spaceship_record_name }}"
+              address: "{{ spaceship_record_hostvars.get('ansible_host', item) }}"
               ttl: 3600
               priority: 0
           loop: "{{ ansible_play_hosts | default([]) }}"
@@ -44,19 +46,23 @@
             loop_var: item
 
         - name: Print created list of records
-          when: desired_records | length > 0
+          when: spaceship_desired_records | length > 0
           ansible.builtin.debug:
-            var: desired_records
+            var: spaceship_desired_records
 
         - name: Apply DNS changes to SpaceShip
-          when: desired_records | length > 0
+          when:
+            - spaceship_desired_records | length > 0
+            - not ansible_check_mode
+          no_log: true
+          diff: false
           ansible.builtin.uri:
-            url: "{{ spaceship_api_base_url }}/dns/records/{{ domain_name }}"
+            url: "{{ spaceship_api_base_url }}/dns/records/{{ spaceship_domain_name }}"
             method: PUT
             headers:
               X-Api-Key: "{{ spaceship_dns_credentials.api_key }}"
               X-Api-Secret: "{{ spaceship_dns_credentials.api_secret }}"
             body_format: json
             body:
-              items: "{{ desired_records }}"
+              items: "{{ spaceship_desired_records }}"
             status_code: 204

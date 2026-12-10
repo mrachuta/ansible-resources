@@ -1,6 +1,11 @@
 ---
-vm_configuration_use_vault: true
-vm_configuration_use_vault_default_user: false
+# SSH credential source is controlled by homelab_use_vault_for_authentication.
+vm_configuration_vault_kv_mount: "{{ homelab_vault_kv_mount }}"
+vm_configuration_bootstrap: false
+vm_configuration_environment: prd
+vm_configuration_vault_auth_path: "resources/{{ vm_configuration_environment }}/vm/{{ inventory_hostname }}/auth"
+# Storage can be overridden independently of the SSH credential source.
+vm_configuration_store_credentials_in_vault: "{{ homelab_use_vault_for_authentication | default(false) | bool }}"
 vm_configuration_remove_root_password: false
 vm_configuration_create_technical_user: true
 vm_configuration_create_default_user: true
