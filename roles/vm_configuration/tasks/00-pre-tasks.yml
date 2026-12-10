@@ -25,7 +25,6 @@
   tags:
     - always
     - vmc.pre-tasks
-    - vmc.00.02
   block:
     - name: "[00.02] Read bootstrap credentials from Vault"
       ansible.builtin.set_fact:
@@ -35,6 +34,8 @@
             vm_configuration_vault_auth_path,
             engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))
           ).secret }}
+      tags:
+        - vmc.00.02
 
     - name: "[00.03] Use bootstrap credentials for the initial connection"
       ansible.builtin.set_fact:
@@ -56,6 +57,8 @@
         # Trust a previously unseen key once, but reject any later change.
         # The accepted key is saved in the controller user's ~/.ssh/known_hosts.
         ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"
+      tags:
+        - vmc.00.03
 
 - name: "[00.04] Configure managed-user access using shared Vault authentication"
   when:
@@ -92,7 +95,6 @@
   no_log: true
   tags:
     - vmc.pre-tasks
-    - vmc.00.07
   block:
     - name: "[00.07] Read RHEL registration credentials from Vault"
       ansible.builtin.set_fact:
@@ -102,6 +104,8 @@
             'infra/ansible',
             engine_mount_point=(vm_configuration_vault_kv_mount | default('secret'))
           ).secret }}
+      tags:
+        - vmc.00.07
 
     - name: "[00.08] Register RHEL system with Red Hat Subscription Management"
       community.general.redhat_subscription:
@@ -109,3 +113,5 @@
         username: "{{ vm_configuration_rhel_registration_credentials.rhel_registration_username }}"
         password: "{{ vm_configuration_rhel_registration_credentials.rhel_registration_password }}"
         auto_attach: true
+      tags:
+        - vmc.00.08
